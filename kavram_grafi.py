@@ -61,8 +61,9 @@ class Node:
     qid: str
     depth: dict = field(default_factory=dict)  # merkez -> en kısa adım sayısı
     origin: set = field(default_factory=set)   # iptc:medtop:..., manual, label-search, expand
-    status: str = "kept"                       # seed | kept | pruned | overflow
+    status: str = "kept"                       # seed | kept | leaf | pruned | overflow
     reason: str = ""
+    expand: bool = True                        # tohumlar için: genişletilsin mi
     meta: dict = field(default_factory=dict)
 
 
@@ -213,6 +214,7 @@ def load_iptc_graph(ua: str, cache_dir: Path, local_file: str | None = None):
 
 
 def classify_label(label: str, rules: dict, default: str) -> str:
+    """Dal (2. seviye) ataması: ilk eşleşen merkez kazanır."""
     low = label.lower()
     for hub, kws in rules.items():
         if any(k in low for k in kws):
@@ -220,8 +222,21 @@ def classify_label(label: str, rules: dict, default: str) -> str:
     return default
 
 
+def concept_hubs(label: str, compiled: dict) -> list:
+    """Kavram düzeyi ek merkezler: kavramın kendi etiketi eşleşen TÜM merkezleri ekler."""
+    low = label.lower()
+    return [hub for hub, pats in compiled.items() if any(p.search(low) for p in pats)]
+
+
 def iptc_seeds(g, icfg: dict):
-    """IPTC alt ağaçlarındaki Wikidata eşlemelerini merkezlere ayırır."""
+    """IPTC alt ağaçlarındaki Wikidata eşlemelerini merkezlere ayırır.
+
+    Her kavram önce dalının merkezini miras alır, sonra kendi etiketi
+    concept_rules'taki kalıplarla eşleşen merkezleri EK olarak alır
+    (ör. 'central bank' ekonomi dalında ama finans da eklenir -> köprü tohum).
+    no_expand_branches'taki dallarda yalnızca ek merkez kazanmış kavramlar genişletilir.
+    """
+    import re
     from rdflib.namespace import SKOS
 
     def code(u):
@@ -256,8 +271,14 @@ def iptc_seeds(g, icfg: dict):
                 return d[lang]
         return ""
 
+    def as_list(v):
+        return list(v) if isinstance(v, (list, tuple)) else [v]
+
     rules = icfg.get("keyword_rules", {})
-    overrides = {str(k): v for k, v in (icfg.get("overrides") or {}).items()}
+    compiled = {h: [re.compile(p) for p in pats]
+                for h, pats in (icfg.get("concept_rules") or {}).items()}
+    overrides = {str(k): as_list(v) for k, v in (icfg.get("overrides") or {}).items()}
+    no_expand = {str(x) for x in (icfg.get("no_expand_branches") or [])}
     default = icfg.get("default_for_auto", "economy")
     seeds, review = [], []
     for root, mode in icfg["roots"].items():
@@ -270,24 +291,31 @@ def iptc_seeds(g, icfg: dict):
             if c in seen:
                 continue
             seen.add(c)
+            extra = []
             if c in overrides:
-                hubs = [overrides[c]]
-            elif mode == "auto":
-                if c == root:
-                    hubs = ["finance", "business", "economy"]
-                elif l2 in overrides:
-                    hubs = [overrides[l2]]
-                else:
-                    hubs = [classify_label(label(l2), rules, default)]
+                hubs = overrides[c]
             else:
-                hubs = [mode]
+                if mode == "auto":
+                    if c == root:
+                        base = ["finance", "business", "economy"]
+                    elif l2 in overrides:
+                        base = overrides[l2]
+                    else:
+                        base = [classify_label(label(l2), rules, default)]
+                else:
+                    base = [mode]
+                extra = [h for h in concept_hubs(label(c), compiled) if h not in base]
+                hubs = base + extra
+            in_no_expand = c in no_expand or (l2 in no_expand)
+            expandable = not in_no_expand or bool(extra) or c in overrides
             matches = sorted(wd.get(c, ()))
             for q, kind in matches:
-                seeds.append((q, hubs, f"iptc:medtop:{c}", kind, label(c)))
+                seeds.append((q, hubs, f"iptc:medtop:{c}", kind, label(c), expandable))
             review.append({
                 "medtop": c, "label": label(c), "level": level,
                 "level2_branch": f"{l2} {label(l2)}" if l2 else "",
-                "hubs": "|".join(hubs),
+                "hubs": "|".join(hubs), "added_by_label": "|".join(extra),
+                "expand": int(expandable),
                 "wikidata": "|".join(f"{q}({k})" for q, k in matches)})
             for ch in children.get(c, ()):
                 stack.append((ch, ch if c == root else l2, level + 1))
@@ -320,6 +348,7 @@ def expand(wd, nodes: dict, cfg: dict, depth: int, log=print):
     inbound = cfg["relations"].get("inbound") or []
     outbound = cfg["relations"].get("outbound") or []
     budget = int(cfg.get("max_new_per_hop_per_hub", 5000))
+    fanout_cap = int(cfg.get("fanout_cap", 0) or 0)
     langs = cfg.get("languages", ["en", "tr"])
     any_set = set(cfg.get("prune_if_any_instance_of") or [])
     only_set = set(cfg.get("prune_if_only_instance_of") or [])
@@ -327,21 +356,32 @@ def expand(wd, nodes: dict, cfg: dict, depth: int, log=print):
     edges = set()
     stats = []
 
-    frontier = {q for q, n in nodes.items() if n.status == "seed"}
+    def expandable(n):
+        return n.status == "kept" or (n.status == "seed" and n.expand)
+
+    frontier = {q for q, n in nodes.items() if n.status == "seed" and n.expand}
+    log(f"Genişletilmeyen tohum: {sum(1 for n in nodes.values() if n.status == 'seed' and not n.expand)}")
     for hop in range(1, depth + 1):
         if not frontier:
             break
         log(f"Adım {hop}: {len(frontier)} düğümden genişletiliyor...")
-        cand = defaultdict(dict)  # child -> hub -> depth
+        cand = defaultdict(dict)        # child -> hub -> depth
+        via = defaultdict(set)          # child -> {(parent, prop, dir)}
+        fan = defaultdict(int)          # (parent, prop, dir) -> çocuk sayısı
         for b in chunks(sorted(frontier), BATCH):
             for parent, child, prop, direction in wd.edges(b, inbound, outbound):
                 if direction == "in":
                     edges.add((child, prop, parent))
                 else:
                     edges.add((parent, prop, child))
+                key = (parent, prop, direction)
+                if child not in via or key not in via[child]:
+                    fan[key] += 1
+                via[child].add(key)
                 for hub, d in nodes[parent].depth.items():
                     if d + 1 < cand[child].get(hub, 10 ** 9):
                         cand[child][hub] = d + 1
+        capped = {k for k, v in fan.items() if fanout_cap and v > fanout_cap}
 
         new_frontier = set()
         new_children = [c for c in cand if c not in nodes]
@@ -359,12 +399,13 @@ def expand(wd, nodes: dict, cfg: dict, depth: int, log=print):
                         changed = True
                 if changed:
                     improved += 1
-                    if n.status in ("seed", "kept"):
+                    if expandable(n):
                         new_frontier.add(c)
 
-        # Yeni düğümler: önce budama, sonra merkez başına bütçe (sitelinks'e göre)
-        pruned = 0
+        # Yeni düğümler: budama -> yaprak (sınırı aşan ebeveynden gelen) -> bütçe
+        pruned = leaf = 0
         per_hub = defaultdict(list)
+        leaf_hub = defaultdict(int)
         for c in new_children:
             m = meta.get(c, {})
             n = Node(qid=c, depth=dict(cand[c]), origin={"expand"}, meta=m)
@@ -372,14 +413,22 @@ def expand(wd, nodes: dict, cfg: dict, depth: int, log=print):
             if reason:
                 n.status, n.reason = "pruned", reason
                 pruned += 1
+            elif capped and via[c] and via[c] <= capped:
+                k = sorted(via[c])[0]
+                n.status, n.reason = "leaf", f"fanout>{fanout_cap}:{k[0]}:{k[1]}"
+                leaf += 1
+                for hub in n.depth:
+                    leaf_hub[hub] += 1
             nodes[c] = n
-            if n.status != "pruned":
+            if n.status not in ("pruned", "leaf"):
                 for hub in n.depth:
                     per_hub[hub].append(c)
 
         within = set()
         hop_stat = {"hop": hop, "frontier": len(frontier), "candidates": len(cand),
-                    "new": len(new_children), "pruned": pruned, "improved": improved,
+                    "new": len(new_children), "pruned": pruned, "leaf": leaf,
+                    "improved": improved,
+                    "capped_parents": sorted(f"{k[0]}:{k[1]}:{fan[k]}" for k in capped),
                     "per_hub": {}}
         for hub in HUBS:
             ranked = sorted(per_hub.get(hub, []),
@@ -387,11 +436,12 @@ def expand(wd, nodes: dict, cfg: dict, depth: int, log=print):
             keep = ranked[:budget]
             within.update(keep)
             hop_stat["per_hub"][hub] = {"new": len(ranked), "kept": len(keep),
-                                        "overflow": max(0, len(ranked) - budget)}
+                                        "overflow": max(0, len(ranked) - budget),
+                                        "leaf": leaf_hub.get(hub, 0)}
         overflow = 0
         for c in new_children:
             n = nodes[c]
-            if n.status == "pruned":
+            if n.status in ("pruned", "leaf"):
                 continue
             if c in within:
                 n.status = "kept"
@@ -401,8 +451,8 @@ def expand(wd, nodes: dict, cfg: dict, depth: int, log=print):
                 overflow += 1
         hop_stat["overflow"] = overflow
         stats.append(hop_stat)
-        log(f"  yeni={len(new_children)} budanan={pruned} taşan={overflow} "
-            f"güncellenen={improved} | " +
+        log(f"  yeni={len(new_children)} budanan={pruned} yaprak={leaf} taşan={overflow} "
+            f"güncellenen={improved} sınırı aşan ebeveyn={len(capped)} | " +
             " ".join(f"{h}={hop_stat['per_hub'][h]['kept']}" for h in HUBS))
         frontier = new_frontier
     return edges, stats
@@ -415,20 +465,21 @@ def collect_seeds(wd, cfg, iptc_graph):
     nodes: dict[str, Node] = {}
     review_rows = []
 
-    def add(q, hubs, origin):
-        n = nodes.setdefault(q, Node(qid=q, status="seed"))
+    def add(q, hubs, origin, expand=True):
+        n = nodes.setdefault(q, Node(qid=q, status="seed", expand=False))
         for h in hubs:
             n.depth[h] = 0
         n.origin.add(origin)
+        n.expand = n.expand or expand  # bir kökenden genişletilebilirse genişletilir
 
     iptc_review = []
     icfg = cfg.get("iptc") or {}
     if icfg.get("enabled", True) and iptc_graph is not None:
         seeds, iptc_review = iptc_seeds(iptc_graph, icfg)
-        for q, hubs, origin, kind, lab in seeds:
+        for q, hubs, origin, kind, lab, exp in seeds:
             if kind == "close" and not icfg.get("use_close_match", True):
                 continue
-            add(q, hubs, f"{origin}({kind})")
+            add(q, hubs, f"{origin}({kind})", exp)
 
     for hub, qids in (cfg.get("manual_seeds") or {}).items():
         for q in qids or []:
@@ -462,6 +513,7 @@ def write_outputs(out: Path, nodes, edges, stats, iptc_review, search_rows, cfg,
     rows = []
     for q, n in sorted(nodes.items()):
         r = {"qid": q, "status": n.status, "reason": n.reason,
+             "expand": int(n.expand) if n.status == "seed" else "",
              **{f"label_{l}": n.meta.get(f"label_{l}", "") for l in langs},
              "desc_en": n.meta.get("desc_en", ""), "sitelinks": n.meta.get("sitelinks", 0),
              "website": n.meta.get("website", ""), "p31": "|".join(n.meta.get("p31") or []),
@@ -475,7 +527,7 @@ def write_outputs(out: Path, nodes, edges, stats, iptc_review, search_rows, cfg,
         r["n_hubs"] = hubs_hit
         r["bridge"] = int(hubs_hit >= 2)
         rows.append(r)
-    fields = (["qid", "status", "reason"] + [f"label_{l}" for l in langs] +
+    fields = (["qid", "status", "reason", "expand"] + [f"label_{l}" for l in langs] +
               ["desc_en", "sitelinks", "website", "p31", "origin"] +
               [f"d_{h}" for h in HUBS] + [f"s_{h}" for h in HUBS] + ["n_hubs", "bridge"])
     write_csv(out / "nodes.csv", rows, fields)
@@ -486,32 +538,51 @@ def write_outputs(out: Path, nodes, edges, stats, iptc_review, search_rows, cfg,
     seed_rows = [r for r in rows if r["status"] == "seed"]
     seed_review = [{"role": "seed", "qid": r["qid"],
                     "hubs": "|".join(h for h in HUBS if r[f"d_{h}"] == 0),
-                    "origin": r["origin"], "label": r.get("label_en", ""),
+                    "origin": r["origin"], "expand": r["expand"], "label": r.get("label_en", ""),
                     "description": r["desc_en"], "p31": r["p31"]} for r in seed_rows]
     for q, m in excl_meta.items():
         seed_review.append({"role": "prune-class", "qid": q, "label": m.get("label_en", ""),
                             "description": m.get("desc_en", "")})
     seed_review += search_rows
     write_csv(out / "seed_review.csv", seed_review,
-              ["role", "qid", "hubs", "origin", "label", "description", "p31",
+              ["role", "qid", "hubs", "origin", "expand", "label", "description", "p31",
                "query", "hub", "rank", "chosen"])
     if iptc_review:
         write_csv(out / "iptc_hub_review.csv", iptc_review,
-                  ["medtop", "label", "level", "level2_branch", "hubs", "wikidata"])
+                  ["medtop", "label", "level", "level2_branch", "hubs", "added_by_label",
+                   "expand", "wikidata"])
 
     summary = {
         "nodes_total": len(rows),
         "by_status": {s: sum(r["status"] == s for r in rows)
-                      for s in ("seed", "kept", "pruned", "overflow")},
+                      for s in ("seed", "kept", "leaf", "pruned", "overflow")},
         "by_hub_kept_or_seed": {h: sum(1 for r in rows if r[f"d_{h}"] != ""
-                                       and r["status"] in ("seed", "kept")) for h in HUBS},
-        "bridges_kept": sum(1 for r in rows if r["bridge"] and r["status"] in ("seed", "kept")),
+                                       and r["status"] in ("seed", "kept", "leaf")) for h in HUBS},
+        "bridges_kept": sum(1 for r in rows if r["bridge"] and r["status"] in ("seed", "kept", "leaf")),
         "edges": len(edges),
         "hops": stats,
     }
     (out / "stats.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                                     encoding="utf-8")
     return summary
+
+
+def write_p31_top(out: Path, nodes, wd, langs, cache, top=60):
+    """En sık P31 (örneği) sınıflarını etiketleriyle raporlar: budama/varlık kuralı yazmak için."""
+    from collections import Counter
+    cnt = defaultdict(Counter)
+    for n in nodes.values():
+        for c in n.meta.get("p31") or ["(yok)"]:
+            cnt[c][n.status] += 1
+    order = sorted(cnt, key=lambda c: -sum(v for k, v in cnt[c].items() if k != "seed"))[:top]
+    labs = fetch_meta(wd, [c for c in order if c.startswith("Q")], langs, cache)
+    rows = [{"p31": c, "label_en": labs.get(c, {}).get("label_en", ""),
+             "desc_en": labs.get(c, {}).get("desc_en", ""),
+             "total": sum(cnt[c].values()), **{s: cnt[c].get(s, 0) for s in
+                                                ("seed", "kept", "leaf", "pruned", "overflow")}}
+            for c in order]
+    write_csv(out / "p31_top.csv", rows, ["p31", "label_en", "desc_en", "total", "seed", "kept",
+                                          "leaf", "pruned", "overflow"])
 
 
 # ----------------------------------------------------------------------------
@@ -532,6 +603,7 @@ def run(cfg, out: Path, depth: int, wd, iptc_graph, log=print):
     excl_meta = fetch_meta(wd, excl, langs, cache)
     edges, stats = expand(wd, nodes, cfg, depth, log=log)
     summary = write_outputs(out, nodes, edges, stats, iptc_review, search_rows, cfg, excl_meta)
+    write_p31_top(out, nodes, wd, langs, cache, top=int(cfg.get("p31_report_top", 60)))
     log(json.dumps({k: v for k, v in summary.items() if k != "hops"}, ensure_ascii=False))
     return summary
 

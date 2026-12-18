@@ -4,6 +4,9 @@ user_agent: "kavram-grafi/0.1 (https://github.com/ibrahim0karadeniz-hue/kavram-g
 
 depth: 2                        # kaç adım genişletilecek
 max_new_per_hop_per_hub: 5000   # her adımda merkez başına en fazla yeni düğüm (fazlası overflow)
+fanout_cap: 500                 # tek ebeveyn+ilişkiden bundan fazla çocuk gelirse çocuklar 'leaf' olur
+                                # (grafta kalır, genişletilmez): "X ülkesinin siyaseti" gibi sayımlar
+p31_report_top: 60              # p31_top.csv'de raporlanacak sınıf sayısı
 pause_seconds: 1.0              # sorgular arası bekleme
 languages: [en, tr]             # etiket dilleri (ör. ja, zh, ko eklenebilir)
 
@@ -20,6 +23,26 @@ iptc:
     business: [business, enterprise, compan, corporat, industr, sector, merger, product, manufactur]
     economy:  [econom, trade, employ, inflation, macro, labour, labor, price, tax, budget]
   default_for_auto: economy
+  # Kavram düzeyi EK merkezler: kavramın kendi etiketi eşleşirse o merkez de eklenir (dalınkine ek).
+  # Kelime sınırlı düzenli ifadeler (küçük harf). Ör. "central bank" ekonomi dalında + finans -> köprü.
+  concept_rules:
+    finance:  ['\bfinanc', '\bbank', '\bstocks?\b', '\bsecurities\b', '\bbonds?\b', '\binsur',
+               '\binvest', '\bcurrenc', '\bcrypto', '\bcredit', '\bdebt', '\bloans?\b', '\blending\b',
+               '\bmortgage', '\binterest rates?\b', '\bmonetar', '\bfunds?\b', '\bcrowdfund',
+               '\bbrok(?:ing|er|erage)', '\b(?:money|capital|stock|bond|foreign exchange|financial) markets?\b',
+               '\bemerging markets?\b', '\bbankrupt', '\bbuyback', '\bflotation', '\bderivativ', '\bcommodit']
+    business: ['\bbusiness', '\benterprise', '\bcompan', '\bcorporat', '\bindustr', '\bmerger',
+               '\bacquisition', '\bmarketing\b', '\bmarket (?:research|trend)']
+    economy:  ['\beconom', '\btrade\b', '\bemploy', '\binflation', '\bmacro', '\blabou?r\b', '\bprices?\b',
+               '\btax(?:es|ation)?\b', '\bbudget', '\bgdp\b', '\brecession', '\bcentral bank',
+               '\bmonetary policy', '\b(?:government|public|sovereign) debt', '\bpublic finance',
+               '\bcurrenc', '\binterest rates?\b']
+    politics: ['\bpolitic', '\bgovernment', '\belection', '\bparliament', '\bpolicy\b', '\bsanction',
+               '\bregulat', '\bnationali[sz]', '\bprivati[sz]', '\bsubsid', '\bcampaign financ']
+  # Bu dallardaki kavramlar tohum olarak kalır ama genişletilmez (gıda, giyim, yazılım gibi
+  # ürün sınıflarının alt türleri gürültü üretiyor). Etiketiyle ek merkez kazananlar
+  # (ör. banking -> finans) yine genişletilir.
+  no_expand_branches: ["20000209"]   # products and services
   # iptc_hub_review.csv'ye bakıp yanlış atananları burada düzelt. Anahtar: medtop kodu
   overrides: {}
   #  "20000349": business
@@ -29,11 +52,14 @@ manual_seeds:
   economy:  [Q159810]    # economy: üretim, dağıtım ve tüketim alanı (bilim dalı olan "economics" DEĞİL)
   politics: [Q7163]      # politics (IPTC medtop:11000000 ile exactMatch)
   business: [Q4830453]   # business enterprise (IPTC medtop:20000349 ile exactMatch)
-  finance:  []           # IPTC'den gelir; aşağıdaki etiket aramasıyla da desteklenir
+  finance:
+    - Q43015     # finance: Wikidata'da alan ve bilim dalı tek kayıtta; alt kavramları
+                 #   (kurumsal, kişisel, kamu, sürdürülebilir finans) değerli olduğu için tutuldu
+    - Q837171    # financial services (IPTC medtop:20001370 ile exactMatch)
 
 # 3) QID'si bilinmeyen tohumlar: etiketle aranır, ilk sonuç alınır, tüm adaylar seed_review.csv'ye yazılır
-resolve_labels:
-  finance: ["finance"]
+#    İlk çalıştırmada "finance" araması bilim dalı kaydını (Q43015) getirdi; artık elle veriliyor.
+resolve_labels: {}
 
 # 4) Genişletme ilişkileri
 relations:

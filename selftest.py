@@ -23,6 +23,14 @@ m:20000390 skos:prefLabel "stocks"@en-GB ; skos:broader m:20000385 ;
     skos:closeMatch <http://www.wikidata.org/entity/Q901> .
 m:20000344 skos:prefLabel "economy"@en-GB ; skos:broader m:04000000 ;
     skos:exactMatch <http://www.wikidata.org/entity/Q159810> .
+m:20000209 skos:prefLabel "products and services"@en-GB ; skos:broader m:04000000 ;
+    skos:exactMatch <http://www.wikidata.org/entity/Q3958441> .
+m:20000210 skos:prefLabel "food"@en-GB ; skos:broader m:20000209 ;
+    skos:exactMatch <http://www.wikidata.org/entity/Q2095> .
+m:20000274 skos:prefLabel "banking"@en-GB ; skos:broader m:20000209 ;
+    skos:exactMatch <http://www.wikidata.org/entity/Q3435731> .
+m:20000350 skos:prefLabel "central bank"@en-GB ; skos:broader m:20000344 ;
+    skos:exactMatch <http://www.wikidata.org/entity/Q66344> .
 m:11000000 skos:prefLabel "politics"@en-GB ;
     skos:exactMatch <http://www.wikidata.org/entity/Q7163> .
 """
@@ -40,7 +48,9 @@ STATEMENTS = [
     ("Q600", "P1269", "Q7163"),    # Kategori:Politika => budanır
     ("Q900", "P527", "Q902"),      # piyasa -> parçası: likidite
     ("Q902", "P279", "Q159810"),   # (kısa yol kontrolü için ekstra kenar yok)
-]
+    ("Q2096", "P279", "Q2095"),    # zencefilli kurabiye -> gıda  (gıda genişletilmemeli)
+    ("Q3436", "P279", "Q3435731"), # ticari bankacılık -> bankacılık (genişletilmeli)
+] + [(f"Q70{i:02d}", "P1269", "Q7163") for i in range(5)]   # 5 x "X ülkesinin siyaseti"
 META = {
     "Q159810": ("economy", "ekonomi", 200, ["Q1"]),
     "Q7163": ("politics", "politika", 220, ["Q1"]),
@@ -58,6 +68,11 @@ META = {
     "Q600": ("Category:Politics", "", 50, ["Q4167836"]),
     "Q902": ("market liquidity", "piyasa likiditesi", 20, ["Q4"]),
     "Q11862829": ("academic discipline", "akademik disiplin", 0, []),
+    "Q2095": ("food", "gıda", 300, ["Q2"]), "Q2096": ("gingerbread man", "", 28, ["Q2"]),
+    "Q3435731": ("banking", "bankacılık", 120, ["Q2"]), "Q3436": ("commercial bank", "", 60, ["Q2"]),
+    "Q66344": ("central bank", "merkez bankası", 150, ["Q2"]),
+    "Q3958441": ("product", "ürün", 100, ["Q2"]), "Q837171": ("financial services", "", 50, ["Q2"]),
+    **{f"Q70{i:02d}": (f"politics of country {i}", "", 10 + i, ["Q3"]) for i in range(5)},
 }
 
 
@@ -94,13 +109,16 @@ def check(cond, msg):
     return bool(cond)
 
 
-def run_case(cfg, budget=None):
+def run_case(cfg, budget=None, fanout=None):
     from rdflib import Graph
     g = Graph()
     g.parse(data=IPTC_TTL, format="turtle")
     c = json.loads(json.dumps(cfg))
     if budget is not None:
         c["max_new_per_hop_per_hub"] = budget
+    if fanout is not None:
+        c["fanout_cap"] = fanout
+    c["resolve_labels"] = {"finance": ["finance"]}   # etiket aramasını da test et
     tmp = Path(tempfile.mkdtemp())
     summary = kg.run(c, tmp, 2, FakeWD(), g, log=lambda *a: None)
     with (tmp / "nodes.csv").open(encoding="utf-8") as f:
@@ -129,7 +147,13 @@ def main():
                 "3. seviye closeMatch dalın merkezini miras alıyor")
     ok &= check(n["Q4830453"]["d_business"] == "0", "işletme -> iş dünyası tohumu")
     ok &= check(n["Q43015"]["status"] == "seed" and n["Q43015"]["d_finance"] == "0",
-                "etiket aramasıyla finans tohumu eklendi")
+                "finans tohumu (elle + etiket araması) eklendi")
+    ok &= check(n["Q66344"]["d_finance"] == "0" and n["Q66344"]["d_economy"] == "0"
+                and n["Q66344"]["bridge"] == "1", "merkez bankası: ekonomi dalı + etiketten finans = köprü tohum")
+    ok &= check(n["Q2095"]["status"] == "seed" and n["Q2095"]["expand"] == "0" and "Q2096" not in n,
+                "ürün dalındaki 'gıda' tohum ama genişletilmedi")
+    ok &= check(n["Q3435731"]["expand"] == "1" and n["Q3435731"]["d_finance"] == "0" and "Q3436" in n,
+                "ürün dalındaki 'bankacılık' finans kazandı ve genişletildi")
     ok &= check(n["Q101"]["d_economy"] == "2", "2. adımda komuta ekonomisi bulundu")
     ok &= check(n["Q301"]["d_business"] == "2", "2. adımda anonim şirket bulundu")
     ok &= check(n["Q400"]["bridge"] == "1" and n["Q400"]["d_politics"] == "1"
@@ -154,6 +178,15 @@ def main():
     s1, n1, _ = run_case(cfg, budget=1)
     ok &= check(any(r["status"] == "overflow" for r in n1.values()), "taşan düğümler 'overflow'")
     ok &= check(n1["Q300"]["status"] == "kept", "en çok bağlantılı aday (şirket) tutuldu")
+
+    print("4) Fanout sınırı (ebeveyn başına 3)")
+    s2, n2, _ = run_case(cfg, fanout=3)
+    ok &= check(all(n2[f"Q70{i:02d}"]["status"] == "leaf" for i in range(5)),
+                "politikadan gelen 5+ 'ülke siyaseti' yaprak oldu")
+    ok &= check(n2["Q400"]["status"] == "kept",
+                "aynı ebeveynden gelse de başka sınırsız yoldan gelen köprü düğüm tutuldu")
+    ok &= check(s2["hops"][0]["capped_parents"] == ["Q7163:P1269:8"],
+                "sınırı aşan ebeveyn stats.json'da raporlandı")
 
     print("\nÖzet (2. durum):", json.dumps({k: v for k, v in s.items() if k != "hops"},
                                            ensure_ascii=False))
