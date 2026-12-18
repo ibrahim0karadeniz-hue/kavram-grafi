@@ -1,0 +1,41 @@
+# Actions sekmesinden "Run workflow" ile elle çalıştırılır.
+name: kavram-grafi
+
+on:
+  workflow_dispatch:
+    inputs:
+      depth:
+        description: "Genişletme adım sayısı"
+        default: "2"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}          # isteğe bağlı: Settings > Secrets
+      HF_DATASET: ${{ vars.HF_DATASET }}         # isteğe bağlı: Settings > Variables, ör. kullanici/kavram-grafi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python kavram_grafi.py --selftest
+      - run: python kavram_grafi.py --config config.yaml --out out --depth ${{ inputs.depth }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kavram-grafi
+          path: out/
+      - name: Hugging Face veri setine yükle (HF_TOKEN ve HF_DATASET tanımlıysa)
+        if: ${{ env.HF_TOKEN != '' && env.HF_DATASET != '' }}
+        run: |
+          pip install huggingface_hub
+          python - <<'EOF'
+          import os
+          from huggingface_hub import HfApi
+          api = HfApi()
+          api.create_repo(os.environ["HF_DATASET"], repo_type="dataset", exist_ok=True, private=True)
+          api.upload_folder(folder_path="out", repo_id=os.environ["HF_DATASET"],
+                            repo_type="dataset", path_in_repo="kavram_grafi")
+          EOF
